@@ -87,7 +87,7 @@ async function main() {
   check('resources include subtitles', manifest.json && manifest.json.resources.includes('subtitles'));
   check('types include movie and series', manifest.json && manifest.json.types.includes('movie') && manifest.json.types.includes('series'));
   check('configurationRequired is true', manifest.json && manifest.json.behaviorHints.configurationRequired === true);
-  check('manifest version is 1.1.13', manifest.json && manifest.json.version === '1.1.13');
+  check('manifest version is 1.1.14', manifest.json && manifest.json.version === '1.1.14');
   check('config schema has provider/apiKey/targetLang/prompt/osApiKey',
     manifest.json && ['provider', 'apiKey', 'targetLang', 'prompt', 'osApiKey'].every((k) => manifest.json.config.some((c) => c.key === k)));
   check('CORS header present', manifest.headers.get('access-control-allow-origin') === '*');
@@ -122,7 +122,7 @@ async function main() {
   check('HTML configure page links GitHub and Ko-fi',
     confHtml.text.includes('https://github.com/nkalaitzian/stremio-ai-subtitles') &&
     confHtml.text.includes('https://ko-fi.com/pastouris'));
-  check('HTML configure page shows the addon version', confHtml.text.includes('<p class="version">v1.1.13</p>'));
+  check('HTML configure page shows the addon version', confHtml.text.includes('<p class="version">v1.1.14</p>'));
   check('HTML configure page has Install and Copy Link buttons',
     confHtml.text.includes('id="install"') && confHtml.text.includes('id="copy"') && confHtml.text.includes('Copy Link'));
 
@@ -374,6 +374,33 @@ async function main() {
     !!legacyPrompt && legacyPrompt.includes('{title}') && legacyPrompt.includes('{imdbId}'),
     legacyPrompt ? legacyPrompt.slice(0, 60) : 'no track');
 
+  const legacyConf = await get(`${base}/${legacyPath}/configure`, { Accept: 'text/html' });
+  const legacyTextarea = /<textarea[^>]*>([\s\S]*?)<\/textarea>/.exec(legacyConf.text);
+  check('settings page shows the new default when the legacy prompt was saved',
+    !!legacyTextarea && legacyTextarea[1].includes('context clues') &&
+    !legacyConf.text.includes('Keep names, numbers and tone unchanged'));
+
+  // A track URL generated before the upgrade still carries the legacy prompt.
+  // The VTT endpoint must upgrade it too (title probes a distinct cache entry).
+  if (legacyTrack) {
+    const probe = new URL(legacyTrack.url);
+    probe.searchParams.set('prompt', LEGACY_PROMPT);
+    probe.searchParams.set('title', 'Legacy Probe (2001)');
+    const beforeProbe = await get(`http://127.0.0.1:${MOCK_LLM_PORT}/stats`);
+    const probeVtt = await get(probe.toString());
+    const afterProbe = await get(`http://127.0.0.1:${MOCK_LLM_PORT}/stats`);
+    const probePrompt = afterProbe.json.lastPrompt || '';
+    check('stale track URL carrying the legacy prompt is upgraded at VTT time',
+      probeVtt.text.includes('Γεια σου κόσμε') &&
+      afterProbe.json.translateCalls === beforeProbe.json.translateCalls + 1 &&
+      /context clues/i.test(probePrompt) &&
+      probePrompt.includes('"Legacy Probe (2001)"') &&
+      !probePrompt.includes('Keep names, numbers and tone unchanged'),
+      probePrompt.slice(0, 80));
+  } else {
+    check('stale track URL carrying the legacy prompt is upgraded at VTT time', false, 'no track to fetch');
+  }
+
   const customPrompt = 'My own prompt for {targetLang}.';
   const cfgCustom = { ...cfg, prompt: customPrompt };
   const customPath = encodeURIComponent(JSON.stringify(cfgCustom));
@@ -394,6 +421,10 @@ async function main() {
   check('renderPrompt degrades gracefully without metadata',
     configModule.renderPrompt('{title} | {imdbId}', { targetName: 'Greek', targetCode: 'el' })
       === 'unknown title | unknown');
+  check('renderPrompt upgrades the legacy default prompt',
+    /context clues/i.test(configModule.renderPrompt(LEGACY_PROMPT, {
+      targetName: 'Greek', targetCode: 'el', title: 'X (2001)', imdbId: 'tt0000001',
+    })));
 
   stopServers();
   console.log(`\n${checks - failures}/${checks} checks passed`);

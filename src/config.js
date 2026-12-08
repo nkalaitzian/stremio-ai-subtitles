@@ -288,10 +288,7 @@ function resolveConfig(raw) {
   const sourceOpt = typeof raw.sourceLang === 'string' && raw.sourceLang ? raw.sourceLang : AUTO_OPTION;
   const sourceCode = sourceOpt.toLowerCase().startsWith('auto') ? 'auto' : codeFromOption(sourceOpt) || 'auto';
 
-  const rawPrompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : '';
-  // An untouched field, or the default saved by an older version, gets the
-  // current default (which now carries the title/IMDb context instructions).
-  const prompt = !rawPrompt || rawPrompt === LEGACY_DEFAULT_PROMPT ? DEFAULT_PROMPT : rawPrompt;
+  const prompt = normalizePrompt(raw.prompt);
 
   return {
     providerId,
@@ -307,6 +304,14 @@ function resolveConfig(raw) {
   };
 }
 
+// Returns the prompt to use for a saved value. An empty prompt, or the default
+// saved by a version before 1.1.13, is replaced by the current default so the
+// new context instructions always win. A user-edited prompt is returned as-is.
+function normalizePrompt(prompt) {
+  const trimmed = typeof prompt === 'string' ? prompt.trim() : '';
+  return !trimmed || trimmed === LEGACY_DEFAULT_PROMPT ? DEFAULT_PROMPT : trimmed;
+}
+
 function renderPrompt(prompt, cfg) {
   cfg = cfg || {};
   const label = cfg.targetName && cfg.targetName !== cfg.targetCode
@@ -316,7 +321,9 @@ function renderPrompt(prompt, cfg) {
   // happens to contain "$&" or "$1" is inserted literally.
   const title = typeof cfg.title === 'string' && cfg.title.trim() ? cfg.title.trim() : 'unknown title';
   const imdbId = typeof cfg.imdbId === 'string' && cfg.imdbId.trim() ? cfg.imdbId.trim() : 'unknown';
-  return String(prompt || DEFAULT_PROMPT)
+  // Track URLs generated before the upgrade still carry the legacy prompt;
+  // normalizing here makes the new default win in that case too.
+  return normalizePrompt(prompt)
     .replace(/\{targetLang\}/g, () => label)
     .replace(/\{language\}/g, () => label)
     .replace(/\{title\}/g, () => title)
@@ -331,6 +338,12 @@ function renderPrompt(prompt, cfg) {
 function configureHtml(initialConfig) {
   const schema = configSchema();
   const initial = initialConfig && typeof initialConfig === 'object' ? initialConfig : null;
+  // Keep the page source consistent with the form: a legacy saved prompt is
+  // shown (and re-encoded) as the new default. INITIAL is only used for its
+  // truthiness in the page script, but it must not leak the old prompt.
+  const initialForScript = initial && typeof initial.prompt === 'string'
+    ? { ...initial, prompt: normalizePrompt(initial.prompt) }
+    : initial;
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
   const fields = schema.map((entry) => {
@@ -340,7 +353,10 @@ function configureHtml(initialConfig) {
       '<a href="https://www.opensubtitles.com/en/consumers" target="_blank" rel="noopener">opensubtitles.com/consumers</a>'
     );
     const title = `<label for="${entry.key}">${labelText}</label>`;
-    const value = initial && typeof initial[entry.key] === 'string' ? initial[entry.key] : (entry.default || '');
+    const savedValue = initial && typeof initial[entry.key] === 'string' ? initial[entry.key] : (entry.default || '');
+    // Show the upgraded default on the settings page too, so saving a config
+    // that still carries the pre-1.1.13 prompt visibly moves it forward.
+    const value = entry.key === 'prompt' ? normalizePrompt(savedValue) : savedValue;
     if (entry.type === 'select') {
       const opts = entry.options.map((o) => {
         const selected = o === value ? ' selected' : '';
@@ -410,7 +426,7 @@ function configureHtml(initialConfig) {
 <script>
   const keys = ${JSON.stringify(schema.map((e) => e.key))};
   const secretKeys = ${JSON.stringify(schema.filter((e) => e.type === 'password').map((e) => e.key))};
-  const INITIAL = ${JSON.stringify(initial)};
+  const INITIAL = ${JSON.stringify(initialForScript)};
   const STORAGE_KEY = 'aisubtitles.config.v1';
   function buildPath() {
     const config = {};

@@ -88,6 +88,10 @@ DeepL free endpoint · LibreTranslate public instance · Google free endpoint.
 You can **install the addon multiple times** (different languages or providers per install) — each
 configured install is treated as its own addon.
 
+> **Already installed with the old default prompt?** The new default replaces it automatically — on
+> the settings page, in newly generated track URLs, and even in track URLs cached before the update.
+> A prompt you edited yourself is never touched.
+
 ## Reconfiguring an installed add-on
 
 Installed add-ons show a **⚙ Configure** button on their card in *Stremio → Addons*. It opens the

@@ -18,7 +18,7 @@ on **Stremio's addon configuration screen before install** (protocol-driven, no 
 - **Location:** `D:\Development\stremio-ai-subtitles` (moved here from `C:\Users\nikos\.deepseek` — do not look for it there)
 - **GitHub:** https://github.com/nkalaitzian/stremio-ai-subtitles (public, `main` branch, origin set)
 - **gh CLI:** authenticated as `nkalaitzian`. **git identity:** Nikos Kalaitzian <nikoskalai@gmail.com>
-- **Version:** 1.1.13 (manifest + package.json — keep in sync)
+- **Version:** 1.1.14 (manifest + package.json — keep in sync)
 - **Stack:** Node.js ≥18 (tested on Node 26), Express 4, **zero other runtime deps** (uses global `fetch`, `crypto`, `fs`). CommonJS.
 - **Environment:** Windows (PowerShell), user locale Europe/Athens (Greek default target language is intentional).
 
@@ -28,7 +28,7 @@ on **Stremio's addon configuration screen before install** (protocol-driven, no 
 cd D:\Development\stremio-ai-subtitles
 npm install      # deps already installed
 npm start        # run addon on http://127.0.0.1:7000
-npm test         # 81/81 end-to-end checks with mocked upstreams (no real keys needed)
+npm test         # 84/84 end-to-end checks with mocked upstreams (no real keys needed)
 git pull/push    # commit/push as usual
 ```
 
@@ -82,7 +82,8 @@ scripts/
                      (missing/invalid API key), no-hash IMDb fallback + visible error track,
                      defaults, source-language filtering, provider defaults (deepseek with an
                      empty model), the early ⚠ cue for failed chunks, filename title fallback,
-                     old-default prompt upgrade vs. custom prompt preservation, renderPrompt.
+                     old-default prompt upgrade (config, settings page, stale track URL) vs. custom
+                     prompt preservation, renderPrompt.
 .env.example         PORT/HOST/OPENSUBTITLES_BASE/CINEMETA_BASE/CACHE_DIR (no secrets — keys are per-install config).
 .github/
   FUNDING.yml        Sponsorship links (Ko-fi: pastouris)
@@ -202,9 +203,11 @@ The default prompt tells the model **what** it is translating and **how** to use
 - `config.renderPrompt(prompt, {targetName, targetCode, title, imdbId})` fills `{targetLang}`,
   `{language}`, `{title}` and `{imdbId}` (missing title/IMDb → `unknown title` / `unknown`), using
   function replacers so `$` in a title is literal.
-- `config.resolveConfig` upgrades a saved prompt that exactly equals `LEGACY_DEFAULT_PROMPT` (the
-  pre-1.1.13 default, still embedded in old addon URLs) to the new default; a custom prompt is kept
-  verbatim.
+- `config.normalizePrompt(prompt)` is the single upgrade rule: an empty prompt **or one exactly
+  equal to `LEGACY_DEFAULT_PROMPT`** (the pre-1.1.13 default, still embedded in old addon URLs)
+  becomes the new `DEFAULT_PROMPT`; anything else is kept verbatim. It is applied in three places:
+  `resolveConfig` (list requests/config segment), `renderPrompt` (so track URLs cached before the
+  upgrade are also fixed), and `configureHtml` (the textarea and the page's `INITIAL` script blob).
 - `metadata.lookupTitle({imdbId, type, season, episode})` asks Cinemeta (`v3-cinemeta.strem.io`,
   `CINEMETA_BASE` override) **in parallel with the OpenSubtitles search**, so it adds no latency;
   2.5s timeout, results and misses cached per `type:imdbId`. Format: `Name (year)` plus ` SxxEyy`
@@ -287,12 +290,16 @@ to line splitting + length matching). DeepL/LibreTranslate/Google use their nati
   with the OpenSubtitles search) with a stream-filename fallback; it rides in the track URL. Old
   saved default prompts are upgraded automatically; custom prompts are untouched. Test mocks gained
   a Cinemeta server and prompt capture.
+- v1.1.14 makes the legacy-prompt upgrade unconditional in practice: `normalizePrompt` is applied in
+  `resolveConfig`, `renderPrompt` and `configureHtml`, so a saved pre-1.1.13 default is replaced by
+  the new default on the settings page, in generated track URLs, and in track URLs cached before the
+  update. Custom prompts are still preserved. New checks: settings page + stale `/subtitle.vtt` URL.
 - Added `.github/workflows/deploy.yml`: runs the E2E tests, then force-pushes the tagged commit to
   BeamUp (`dokku@a.baby-beamup.club:<hash>/stremio-ai-subtitles`) on **tag pushes** (any tag) and
   manual `workflow_dispatch` — normal pushes to main do not deploy. BeamUp auth is a dedicated SSH
   key whose public half is on the GitHub account; the private half lives in the `BEAMUP_SSH_KEY`
   repo secret.
-- All tests pass: **81/81** (`npm test`). Nothing is currently broken or in progress.
+- All tests pass: **84/84** (`npm test`). Nothing is currently broken or in progress.
 - `.cache/` and `.cache-test/` are gitignored; caches are safe to delete. The test suite wipes
   `.cache-test` on every run so cache-hit assertions are deterministic.
 - README.md documents usage, deployment (HTTPS required for public hosting; Render/Railway/BeamUp),
