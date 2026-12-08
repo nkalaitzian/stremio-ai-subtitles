@@ -13,21 +13,24 @@ const fs = require('fs');
 
 const MOCK_OS_PORT = 8311;
 const MOCK_LLM_PORT = 8312;
+const MOCK_CINEMETA_PORT = 8313;
 const ADDON_PORT = 8320;
 
 const CACHE_DIR = path.join(__dirname, '..', '.cache-test');
 fs.rmSync(CACHE_DIR, { recursive: true, force: true });
 
 process.env.OPENSUBTITLES_BASE = `http://127.0.0.1:${MOCK_OS_PORT}`;
+process.env.CINEMETA_BASE = `http://127.0.0.1:${MOCK_CINEMETA_PORT}`;
 process.env.MOCK_OS_PORT = String(MOCK_OS_PORT);
 process.env.CACHE_DIR = CACHE_DIR;
 
-const { createOSMock, createLLMMock } = require('./mock-servers');
+const { createOSMock, createLLMMock, createCinemetaMock } = require('./mock-servers');
 
 const addon = require('../src/server');
 
 let osServer;
 let llmServer;
+let cinemetaServer;
 let addonServer;
 let failures = 0;
 let checks = 0;
@@ -47,6 +50,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function startServers() {
   await new Promise((resolve) => { osServer = createOSMock().listen(MOCK_OS_PORT, resolve); });
   await new Promise((resolve) => { llmServer = createLLMMock().listen(MOCK_LLM_PORT, resolve); });
+  await new Promise((resolve) => { cinemetaServer = createCinemetaMock().listen(MOCK_CINEMETA_PORT, resolve); });
   await new Promise((resolve) => { addonServer = addon.listen(ADDON_PORT, resolve); });
   await sleep(200);
 }
@@ -54,6 +58,7 @@ async function startServers() {
 function stopServers() {
   try { osServer.close(); } catch (e) {}
   try { llmServer.close(); } catch (e) {}
+  try { cinemetaServer.close(); } catch (e) {}
   try { addonServer.close(); } catch (e) {}
 }
 
@@ -63,6 +68,10 @@ async function get(url, headers = {}) {
   let json = null;
   try { json = JSON.parse(text); } catch (e) {}
   return { status: res.status, headers: res.headers, text, json };
+}
+
+function trackParam(url, name) {
+  try { return new URL(url).searchParams.get(name); } catch (e) { return null; }
 }
 
 async function main() {
@@ -78,7 +87,7 @@ async function main() {
   check('resources include subtitles', manifest.json && manifest.json.resources.includes('subtitles'));
   check('types include movie and series', manifest.json && manifest.json.types.includes('movie') && manifest.json.types.includes('series'));
   check('configurationRequired is true', manifest.json && manifest.json.behaviorHints.configurationRequired === true);
-  check('manifest version is 1.1.12', manifest.json && manifest.json.version === '1.1.12');
+  check('manifest version is 1.1.13', manifest.json && manifest.json.version === '1.1.13');
   check('config schema has provider/apiKey/targetLang/prompt/osApiKey',
     manifest.json && ['provider', 'apiKey', 'targetLang', 'prompt', 'osApiKey'].every((k) => manifest.json.config.some((c) => c.key === k)));
   check('CORS header present', manifest.headers.get('access-control-allow-origin') === '*');
@@ -101,6 +110,9 @@ async function main() {
     osApiKey: 'mock-os-key',
   };
   check('config object built from schema defaults', cfg.provider && cfg.targetLang && cfg.prompt && cfg.sourceLang);
+  check('default prompt has title/IMDb placeholders and context instructions',
+    cfg.prompt.includes('{title}') && cfg.prompt.includes('{imdbId}') &&
+    /context clues/i.test(cfg.prompt) && /gender/i.test(cfg.prompt));
 
   const confHtml = await get(`${base}/configure`, { Accept: 'text/html' });
   check('HTML configure page has textarea for prompt', confHtml.text.includes('<textarea'));
@@ -110,7 +122,7 @@ async function main() {
   check('HTML configure page links GitHub and Ko-fi',
     confHtml.text.includes('https://github.com/nkalaitzian/stremio-ai-subtitles') &&
     confHtml.text.includes('https://ko-fi.com/pastouris'));
-  check('HTML configure page shows the addon version', confHtml.text.includes('<p class="version">v1.1.12</p>'));
+  check('HTML configure page shows the addon version', confHtml.text.includes('<p class="version">v1.1.13</p>'));
   check('HTML configure page has Install and Copy Link buttons',
     confHtml.text.includes('id="install"') && confHtml.text.includes('id="copy"') && confHtml.text.includes('Copy Link'));
 
@@ -156,6 +168,12 @@ async function main() {
   const enTrack = subs.find((t) => t.label === 'AI from English — sample');
   check('source variants embed their file id and config',
     frTrack && frTrack.url.includes('fileId=43') && frTrack.url.includes('provider=custom') && frTrack.url.includes('model=mock-model'));
+  check('track URLs carry the movie title with its release year',
+    enTrack && trackParam(enTrack.url, 'title') === 'The Mock Movie (1999)', enTrack && trackParam(enTrack.url, 'title'));
+  check('track URLs carry the IMDb id',
+    enTrack && trackParam(enTrack.url, 'imdbId') === 'tt0000001');
+  check('auto track also carries the title',
+    autoTrack && trackParam(autoTrack.url, 'title') === 'The Mock Movie (1999)');
   check('list is cacheable', subsRes.headers.get('cache-control') && subsRes.headers.get('cache-control').includes('max-age'));
 
   // ---- 4b. OpenSubtitles request format + IMDb fallback --------------------
@@ -186,6 +204,9 @@ async function main() {
   const seriesAuto = seriesSubs.find((t) => t.label === 'AI translate (best match)');
   check('series auto track keeps the full episode id',
     !!seriesAuto && decodeURIComponent(seriesAuto.url).includes('id=series:tt0000002:3:4'));
+  check('series title includes the show, release year and SxxEyy',
+    !!seriesAuto && trackParam(seriesAuto.url, 'title') === 'The Mock Show (2019) S03E04',
+    seriesAuto && trackParam(seriesAuto.url, 'title'));
   if (seriesAuto) {
     const seriesVtt = await get(seriesAuto.url);
     check('series auto track resolves and translates', seriesVtt.text.includes('Γεια σου κόσμε'));
@@ -201,6 +222,13 @@ async function main() {
     check('timestamps converted to VTT format', vtt.text.includes('00:00:01.000 --> 00:00:03.000'));
     check('contains Greek translation', vtt.text.includes('Γεια σου κόσμε'));
     check('contains all three cues', vtt.text.includes('Τι κάνεις;') && vtt.text.includes('Τα λέμε σύντομα'));
+
+    const promptStats = await get(`http://127.0.0.1:${MOCK_LLM_PORT}/stats`);
+    const sentPrompts = promptStats.json.prompts || [];
+    check('prompt names the movie, its release year and IMDb id',
+      sentPrompts.some((p) => p.includes('"The Mock Movie (1999)"') && p.includes('tt0000001')));
+    check('prompt asks the model to use context clues for gender/formality',
+      sentPrompts.some((p) => /context clues/i.test(p) && /gender/i.test(p)));
 
     // ---- 6. Cache hits -----------------------------------------------------
     console.log('\n[6] translation cache');
@@ -268,6 +296,20 @@ async function main() {
   check('no hash and no IMDb id yields a visible error track',
     noIdSubs.length === 1 && noIdSubs[0].id === 'ai-error-no-video-id', noIdSubs[0] && noIdSubs[0].id);
 
+  // ---- 8b. Title falls back to the stream filename -------------------------
+  console.log('\n[8b] title falls back to the filename when Cinemeta has no entry');
+  const fnRes = await get(`${base}/${configPath}/subtitles/movie/tt0000009/videoHash=feedface&videoSize=1234&filename=The.Mock.Movie.1999.1080p.WEB-DL.x264-GROUP.mkv.json`);
+  const fnSubs = fnRes.json && fnRes.json.subtitles ? fnRes.json.subtitles : [];
+  check('metadata miss does not break the subtitle list', fnSubs.length === 4, `got ${fnSubs.length}`);
+  const fnAuto = fnSubs.find((t) => t.label === 'AI translate (best match)');
+  check('title derived from the filename keeps the release year',
+    !!fnAuto && trackParam(fnAuto.url, 'title') === 'The Mock Movie (1999)',
+    fnAuto && trackParam(fnAuto.url, 'title'));
+  const cinemetaStats = await get(`http://127.0.0.1:${MOCK_CINEMETA_PORT}/stats`);
+  check('metadata lookup is cached per video (one request for tt0000001)',
+    cinemetaStats.json.lookups.filter((l) => l === 'movie:tt0000001').length === 1,
+    cinemetaStats.json.lookups.join(', '));
+
   // ---- 9. Unconfigured request still works with defaults -------------------
   console.log('\n[9] unconfigured request uses defaults');
   const plain = await get(`${base}/subtitles/movie/tt0000001/videoHash=deadbeef&videoSize=1234.json`);
@@ -315,6 +357,43 @@ async function main() {
   } else {
     check('failed translation track present', false, `got ${failSubs.length}`);
   }
+
+  // ---- 12. Prompt handling: upgrade old default, keep custom prompts -------
+  console.log('\n[12] prompt handling');
+  const LEGACY_PROMPT =
+    'You are a professional subtitle translator. Translate each subtitle line into {targetLang}. ' +
+    'Keep names, numbers and tone unchanged. Output ONLY a JSON array of strings: exactly one ' +
+    'translation per input line, in the same order, with no numbering and no extra commentary.';
+  const cfgLegacy = { ...cfg, prompt: LEGACY_PROMPT };
+  const legacyPath = encodeURIComponent(JSON.stringify(cfgLegacy));
+  const legacyRes = await get(`${base}/${legacyPath}/subtitles/movie/tt0000001/videoHash=deadbeef&videoSize=1234.json`);
+  const legacySubs = legacyRes.json && legacyRes.json.subtitles ? legacyRes.json.subtitles : [];
+  const legacyTrack = legacySubs.find((t) => t.label === 'AI from English — sample');
+  const legacyPrompt = legacyTrack && trackParam(legacyTrack.url, 'prompt');
+  check('old saved default prompt is upgraded to the new one',
+    !!legacyPrompt && legacyPrompt.includes('{title}') && legacyPrompt.includes('{imdbId}'),
+    legacyPrompt ? legacyPrompt.slice(0, 60) : 'no track');
+
+  const customPrompt = 'My own prompt for {targetLang}.';
+  const cfgCustom = { ...cfg, prompt: customPrompt };
+  const customPath = encodeURIComponent(JSON.stringify(cfgCustom));
+  const customRes = await get(`${base}/${customPath}/subtitles/movie/tt0000001/videoHash=deadbeef&videoSize=1234.json`);
+  const customSubs = customRes.json && customRes.json.subtitles ? customRes.json.subtitles : [];
+  const customTrack = customSubs.find((t) => t.label === 'AI from English — sample');
+  check('a custom prompt is kept verbatim',
+    !!customTrack && trackParam(customTrack.url, 'prompt') === customPrompt,
+    customTrack && trackParam(customTrack.url, 'prompt'));
+
+  // ---- 13. Prompt rendering ------------------------------------------------
+  console.log('\n[13] prompt rendering');
+  const configModule = require('../src/config');
+  check('renderPrompt fills title, IMDb id and target language',
+    configModule.renderPrompt('{title} | {imdbId} | {targetLang}',
+      { targetName: 'Greek', targetCode: 'el', title: 'X (2001)', imdbId: 'tt0000001' })
+      === 'X (2001) | tt0000001 | Greek (el)');
+  check('renderPrompt degrades gracefully without metadata',
+    configModule.renderPrompt('{title} | {imdbId}', { targetName: 'Greek', targetCode: 'el' })
+      === 'unknown title | unknown');
 
   stopServers();
   console.log(`\n${checks - failures}/${checks} checks passed`);

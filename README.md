@@ -21,6 +21,11 @@ Stremio player ──▶ addon /subtitles/...json ──▶ OpenSubtitles (find 
 - **API key field** for the chosen provider.
 - **Target language dropdown** (40+ languages).
 - **Prompt text area** — the translation prompt is fully editable and shown on the config screen.
+  Its default automatically names the video being translated (title, release year, IMDb id, and
+  `SxxEyy` for episodes) and tells the model to use the surrounding subtitle lines as context, so
+  grammatical gender, formality and how characters address each other come out right.
+- **Context-aware by default** — the addon looks up the movie/show title via Stremio's free Cinemeta
+  metadata service (falling back to the stream filename), so the AI knows *what* it is translating.
 - **Pick the source subtitle yourself** — every source subtitle found for the video shows up as a
   labeled track in the subtitle menu (e.g. *AI from English — Movie.2010.srt*, *AI from French*),
   so when one source is out of sync or badly transcribed you can translate a different one.
@@ -70,7 +75,7 @@ Then in Stremio:
 | **AI provider** | dropdown | OpenAI, DeepSeek, Grok, OpenRouter, Anthropic, Gemini, DeepL, LibreTranslate, Google (free), Custom OpenAI-compatible |
 | **Provider API key** | password | Key for the selected provider (leave empty for Google/local endpoints) |
 | **Translate subtitles to** | dropdown | The target language (default: Greek) |
-| **Translation prompt** | text area | Prompt sent to LLM providers; `{targetLang}` is replaced with the chosen language |
+| **Translation prompt** | text area | Prompt sent to LLM providers; `{targetLang}`, `{title}` and `{imdbId}` are replaced per video. The default includes the title, release year, IMDb id (`SxxEyy` for episodes) and context/gender instructions |
 | **Source subtitle language** | dropdown | Which original subtitle to translate from (`auto` prefers English) |
 | **Model name** | text | Overrides the provider's default model |
 | **API base URL** | text | Overrides the provider's default endpoint (needed for custom/Ollama/LM Studio) |
@@ -110,6 +115,7 @@ src/
   config.js         Languages, provider registry, config schema, configure HTML page
   providers.js      AI provider adapters (one translate() contract)
   opensubtitles.js  OpenSubtitles.com client (login, search by hash/IMDB, download, caching)
+  metadata.js       Cinemeta title/year lookup (+ filename fallback) for the prompt
   subtitleFormat.js SRT/WebVTT parsing, sanitizing, VTT output
   translate.js      Chunked translation pipeline + memory/disk cache
 scripts/
@@ -241,6 +247,8 @@ it redeploys automatically when you connect the repo.)
   addon URL) and don't host it for the public with your personal keys.
 - Translation cache files live in `.cache/` and contain only subtitle text, not keys.
 - Requests to AI providers go directly from **your server**; nothing is proxied through third parties.
+- To describe the video in the prompt, the addon asks Stremio's public Cinemeta metadata service for
+  the title/year and falls back to the stream filename. Only the IMDb id leaves the server.
 
 ## Troubleshooting
 
@@ -259,6 +267,9 @@ it redeploys automatically when you connect the repo.)
 - **OpenSubtitles 407 / "daily download limit"** — the free account has a daily download quota;
   cached files are not re-downloaded, and re-watching something you translated before uses no quota.
 - **Google Translate fails with 429** — the free endpoint is rate-limited; prefer a keyed provider.
+- **Wrong title in the AI prompt** — the title/year come from Cinemeta for the IMDb id Stremio sends;
+  streams without a matching IMDb id fall back to a title parsed from the stream filename. The prompt
+  is editable, so you can always adjust or remove the context line.
 - **Series** — Stremio sends the episode video id and hash, so per-episode subtitles are matched
   exactly like movies.
 - **Empty track list** — this should no longer happen silently. Streams without a `videoHash`

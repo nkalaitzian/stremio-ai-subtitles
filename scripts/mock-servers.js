@@ -74,6 +74,7 @@ function createOSMock() {
     }
     const matched = q.moviehash === 'deadbeef'
       || q.imdb_id === '1'
+      || q.imdb_id === '9'
       || (q.parent_imdb_id === '2' && q.season_number === '3' && q.episode_number === '4');
     if (!matched) return res.json({ total_count: 0, data: [] });
     return res.json({
@@ -152,10 +153,13 @@ function createLLMMock() {
   app.use(express.json());
   let translateCalls = 0;
   let lastModel = null;
+  const prompts = [];
 
   app.post('/v1/chat/completions', (req, res) => {
     translateCalls++;
     lastModel = req.body && req.body.model ? req.body.model : null;
+    const system = (req.body.messages || []).find((m) => m.role === 'system');
+    if (system && typeof system.content === 'string') prompts.push(system.content);
     if (lastModel === 'fail-model') {
       return res.status(400).json({ error: 'model not found' });
     }
@@ -171,8 +175,41 @@ function createLLMMock() {
     });
   });
 
-  app.get('/stats', (req, res) => res.json({ translateCalls, lastModel }));
+  app.get('/stats', (req, res) => res.json({
+    translateCalls,
+    lastModel,
+    lastPrompt: prompts.length ? prompts[prompts.length - 1] : null,
+    prompts,
+  }));
   return app;
 }
 
-module.exports = { createOSMock, createLLMMock, FIXTURE_SRT, FRENCH_SRT, FIXTURE_TRANSLATIONS };
+// Emulates v3-cinemeta.strem.io/metadata used for movie/show titles.
+function createCinemetaMock() {
+  const app = express();
+  const stats = { lookups: [] };
+
+  app.get('/meta/:type/:id.json', (req, res) => {
+    const { type, id } = req.params;
+    stats.lookups.push(`${type}:${id}`);
+    if (type === 'movie' && id === 'tt0000001') {
+      return res.json({ meta: { id, type, name: 'The Mock Movie', releaseInfo: '1999' } });
+    }
+    if (type === 'series' && id === 'tt0000002') {
+      return res.json({ meta: { id, type, name: 'The Mock Show', releaseInfo: '2019–2021' } });
+    }
+    res.status(404).json({ error: 'not found' });
+  });
+
+  app.get('/stats', (req, res) => res.json(stats));
+  return app;
+}
+
+module.exports = {
+  createOSMock,
+  createLLMMock,
+  createCinemetaMock,
+  FIXTURE_SRT,
+  FRENCH_SRT,
+  FIXTURE_TRANSLATIONS,
+};

@@ -18,7 +18,7 @@ on **Stremio's addon configuration screen before install** (protocol-driven, no 
 - **Location:** `D:\Development\stremio-ai-subtitles` (moved here from `C:\Users\nikos\.deepseek` — do not look for it there)
 - **GitHub:** https://github.com/nkalaitzian/stremio-ai-subtitles (public, `main` branch, origin set)
 - **gh CLI:** authenticated as `nkalaitzian`. **git identity:** Nikos Kalaitzian <nikoskalai@gmail.com>
-- **Version:** 1.1.12 (manifest + package.json — keep in sync)
+- **Version:** 1.1.13 (manifest + package.json — keep in sync)
 - **Stack:** Node.js ≥18 (tested on Node 26), Express 4, **zero other runtime deps** (uses global `fetch`, `crypto`, `fs`). CommonJS.
 - **Environment:** Windows (PowerShell), user locale Europe/Athens (Greek default target language is intentional).
 
@@ -28,7 +28,7 @@ on **Stremio's addon configuration screen before install** (protocol-driven, no 
 cd D:\Development\stremio-ai-subtitles
 npm install      # deps already installed
 npm start        # run addon on http://127.0.0.1:7000
-npm test         # 67/67 end-to-end checks with mocked upstreams (no real keys needed)
+npm test         # 81/81 end-to-end checks with mocked upstreams (no real keys needed)
 git pull/push    # commit/push as usual
 ```
 
@@ -56,6 +56,10 @@ src/
                      Both search and download authenticate with the Api-Key header alone (the
                      consumer key is per-account, so no username/password login is needed).
                      On-disk source cache (30-day TTL).
+  metadata.js        Best-effort video metadata for the translation prompt: Cinemeta lookup
+                     (v3-cinemeta.strem.io, `CINEMETA_BASE` override) by IMDb id -> "Name (year)"
+                     plus " SxxEyy" for episodes; in-memory cache (misses cached too); 2.5s timeout;
+                     filename fallback (titleFromFilename). Never throws.
   subtitleFormat.js  SRT/WebVTT parsing -> cue objects; toVtt(); sanitize() strips tags/ASS overrides;
                      errorVtt() renders in-player error cues.
   translate.js       Chunked translation (≤40 lines or ≤6000 chars per chunk, concurrency 8),
@@ -63,18 +67,23 @@ src/
                      sha1(provider|model|baseUrl|from|to|prompt|lines). Failed chunks keep original
                      text and append a ⚠ cue.
 scripts/
-  mock-servers.js    Mock OpenSubtitles (port 8311) + mock LLM (8312). OS mock serves 3 candidates:
-                     en#42 (500 dls), en#44 (HI, 100 dls), fr#43 (300 dls); French file returns
-                     different SRT content. LLM mock echoes N Greek lines matching input count.
+  mock-servers.js    Mock OpenSubtitles (8311) + mock LLM (8312) + mock Cinemeta (8313). OS mock
+                     serves 3 candidates: en#42 (500 dls), en#44 (HI, 100 dls), fr#43 (300 dls);
+                     French file returns different SRT content; matches imdb ids 1 and 9. LLM mock
+                     echoes N Greek lines matching input count and records every system prompt
+                     (`/stats.prompts`). Cinemeta mock returns "The Mock Movie (1999)" for
+                     movie tt0000001 and "The Mock Show (2019–2021)" for series tt0000002, 404
+                     otherwise (drives the filename fallback test).
   test.js            E2E suite: addon on 8320, .cache-test dir (wiped on every run). Sections:
                      manifest, /configure (JSON+HTML), configured manifest, variant track list,
                      OpenSubtitles request format + IMDb fallback, series episode lookup,
-                     translated VTT from a chosen source, cache hits, auto-track behavior,
-                     French re-translation, error tracks (missing/invalid API key), no-hash IMDb
-                     fallback + visible error track,
+                     translated VTT from a chosen source, title/IMDb/SxxEyy in track URLs and in the
+                     prompt, cache hits, auto-track behavior, French re-translation, error tracks
+                     (missing/invalid API key), no-hash IMDb fallback + visible error track,
                      defaults, source-language filtering, provider defaults (deepseek with an
-                     empty model), and the early ⚠ cue for failed chunks.
-.env.example         PORT/HOST/OPENSUBTITLES_BASE/CACHE_DIR (no secrets — keys are per-install config).
+                     empty model), the early ⚠ cue for failed chunks, filename title fallback,
+                     old-default prompt upgrade vs. custom prompt preservation, renderPrompt.
+.env.example         PORT/HOST/OPENSUBTITLES_BASE/CINEMETA_BASE/CACHE_DIR (no secrets — keys are per-install config).
 .github/
   FUNDING.yml        Sponsorship links (Ko-fi: pastouris)
   workflows/test.yml   `npm test` on every push to main and on pull requests.
@@ -104,7 +113,8 @@ scripts/
   params). Response: `{ "subtitles": [{ id, url, lang, label? }] }`. `url` **must serve WebVTT**
   (stremio-core only understands .vtt; SRT is converted on the fly).
 - `GET /subtitle.vtt?...` — the translated VTT. All settings (provider/model/apiKey/osKey/prompt/
-  langs) are embedded as query params because Stremio fetches the exact URL, without config.
+  langs) are embedded as query params because Stremio fetches the exact URL, without config. Also
+  carries `title` (e.g. `Inception (2010)` / `Show (2019) S01E12`) and `imdbId` from the list step.
 - **CORS `Access-Control-Allow-Origin: *` on every route** (including /manifest.json) — mandatory.
 
 ### Configuration transport (the tricky part)
@@ -180,6 +190,32 @@ renders it as a textarea), then `sourceLang` (select, default `auto`), `model`, 
 `osApiKey` (password, required). Select options are plain strings `"code – Name"`; code parsed
 before ` – `. `{targetLang}` in the prompt is replaced with `Name (code)`.
 
+### Prompt context (v1.1.13)
+
+The default prompt tells the model **what** it is translating and **how** to use the source:
+
+- `config.DEFAULT_PROMPT` embeds `{title}` and `{imdbId}` placeholders plus instructions to use the
+  surrounding subtitle excerpt as context clues — keep grammatical gender, number, formality and the
+  way characters address each other consistent, pick the gender implied for the person being talked
+  about, keep names/numbers/tone. This is what makes Greek (and other gendered languages) come out
+  right.
+- `config.renderPrompt(prompt, {targetName, targetCode, title, imdbId})` fills `{targetLang}`,
+  `{language}`, `{title}` and `{imdbId}` (missing title/IMDb → `unknown title` / `unknown`), using
+  function replacers so `$` in a title is literal.
+- `config.resolveConfig` upgrades a saved prompt that exactly equals `LEGACY_DEFAULT_PROMPT` (the
+  pre-1.1.13 default, still embedded in old addon URLs) to the new default; a custom prompt is kept
+  verbatim.
+- `metadata.lookupTitle({imdbId, type, season, episode})` asks Cinemeta (`v3-cinemeta.strem.io`,
+  `CINEMETA_BASE` override) **in parallel with the OpenSubtitles search**, so it adds no latency;
+  2.5s timeout, results and misses cached per `type:imdbId`. Format: `Name (year)` plus ` SxxEyy`
+  when season/episode are integers. On failure the list handler falls back to
+  `metadata.titleFromFilename(query.filename)` (e.g. `The.Matrix.1999.1080p...` →
+  `The Matrix (1999)`), then to an empty title.
+- The resolved `title` and `imdbId` are embedded in every track URL (`title=`, `imdbId=`), so the
+  `/subtitle.vtt` request needs no metadata call (it only looks one up for old URLs without them).
+- Because the rendered prompt is part of the translate cache key, the same source file translated
+  for different videos is cached separately (intended: different context, different output).
+
 Provider registry (`config.PROVIDERS`): `openai` (gpt-4o-mini), `deepseek` (deepseek-chat,
 **default provider**), `grok` (grok-3, api.x.ai), `openrouter`, `anthropic` (claude-sonnet-4-5),
 `gemini` (gemini-2.5-flash), `deepl` (api-free.deepl.com), `libretranslate`, `google` (free
@@ -244,12 +280,19 @@ to line splitting + length matching). DeepL/LibreTranslate/Google use their nati
   a hash nor an IMDb id the list returns a visible `ai-error-no-video-id` error track. All list-side
   failures therefore surface as a ⚠ track under the target language; Stremio has no toast API, so
   this error track is the only UI channel an addon has.
+- v1.1.13 gives the AI context: the default prompt now names the video — title, release year, IMDb
+  id and `SxxEyy` for episodes — and instructs the model to use the surrounding subtitle lines as
+  context clues for grammatical gender, formality and forms of address (important for Greek and
+  other gendered languages). The title comes from Cinemeta (new `src/metadata.js`, cached, parallel
+  with the OpenSubtitles search) with a stream-filename fallback; it rides in the track URL. Old
+  saved default prompts are upgraded automatically; custom prompts are untouched. Test mocks gained
+  a Cinemeta server and prompt capture.
 - Added `.github/workflows/deploy.yml`: runs the E2E tests, then force-pushes the tagged commit to
   BeamUp (`dokku@a.baby-beamup.club:<hash>/stremio-ai-subtitles`) on **tag pushes** (any tag) and
   manual `workflow_dispatch` — normal pushes to main do not deploy. BeamUp auth is a dedicated SSH
   key whose public half is on the GitHub account; the private half lives in the `BEAMUP_SSH_KEY`
   repo secret.
-- All tests pass: **67/67** (`npm test`). Nothing is currently broken or in progress.
+- All tests pass: **81/81** (`npm test`). Nothing is currently broken or in progress.
 - `.cache/` and `.cache-test/` are gitignored; caches are safe to delete. The test suite wipes
   `.cache-test` on every run so cache-hit assertions are deterministic.
 - README.md documents usage, deployment (HTTPS required for public hosting; Render/Railway/BeamUp),

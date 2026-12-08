@@ -19,6 +19,7 @@ const config = require('./config');
 const subtitleFormat = require('./subtitleFormat');
 const translate = require('./translate');
 const OpenSubtitles = require('./opensubtitles');
+const metadata = require('./metadata');
 
 const PORT = parseInt(process.env.PORT || '7000', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -159,7 +160,7 @@ function parseVideoId(id) {
   return { imdbId: m ? m[1] : null, season, episode };
 }
 
-function buildTrackUrl(base, cfg, type, id, videoHash, videoSize, candidate) {
+function buildTrackUrl(base, cfg, type, id, videoHash, videoSize, candidate, title) {
   const qs = new URLSearchParams({
     id: `${type}:${id}`,
     hash: String(videoHash),
@@ -172,6 +173,10 @@ function buildTrackUrl(base, cfg, type, id, videoHash, videoSize, candidate) {
     apiKey: cfg.apiKey || '',
     osKey: cfg.osApiKey || '',
     prompt: cfg.prompt,
+    // Human-readable title with release year (and SxxEyy for episodes) for the
+    // prompt. Embedded here so /subtitle.vtt needs no extra metadata lookup.
+    title: title || '',
+    imdbId: String(id || '').match(/(tt\d{5,})/i)?.[1] || '',
   });
   if (candidate) {
     qs.set('fileId', String(candidate.fileId));
@@ -216,7 +221,7 @@ function variantLabel(candidate, langName, duplicate) {
   return label;
 }
 
-function buildVariantTracks(base, cfg, candidates, type, id, videoHash, videoSize) {
+function buildVariantTracks(base, cfg, candidates, type, id, videoHash, videoSize, title) {
   const hash8 = String(videoHash).slice(0, 8);
   const tracks = [];
   const withAutoTrack = cfg.sourceCode === 'auto';
@@ -246,7 +251,7 @@ function buildVariantTracks(base, cfg, candidates, type, id, videoHash, videoSiz
       if (tracks.length >= MAX_SOURCE_TRACKS) break;
       tracks.push({
         id: `ai-${cfg.providerId}-${cfg.targetCode}-${c.fileId}-${hash8}`,
-        url: buildTrackUrl(base, cfg, type, id, videoHash, videoSize, c),
+        url: buildTrackUrl(base, cfg, type, id, videoHash, videoSize, c, title),
         lang: cfg.targetCode,
         label: variantLabel(c, langName, list.length > 1),
       });
@@ -256,7 +261,7 @@ function buildVariantTracks(base, cfg, candidates, type, id, videoHash, videoSiz
   if (withAutoTrack) {
     tracks.unshift({
       id: `ai-${cfg.providerId}-${cfg.targetCode}-auto-${hash8}`,
-      url: buildTrackUrl(base, cfg, type, id, videoHash, videoSize, null),
+      url: buildTrackUrl(base, cfg, type, id, videoHash, videoSize, null, title),
       lang: cfg.targetCode,
       label: 'AI translate (best match)',
     });
@@ -305,23 +310,30 @@ async function subtitlesHandler(req, res) {
   }
 
   const os = getOSClient(cfg.osApiKey);
+  const mediaType = type === 'movie' ? 'movie' : 'series';
   try {
-    const candidates = await os.searchBest({
-      videoHash,
-      videoSize,
-      imdbId,
-      type: type === 'movie' ? 'movie' : 'episode',
-      season,
-      episode,
-      languages: cfg.sourceCode === 'auto' ? null : [cfg.sourceCode],
-      limit: 15,
-    });
+    // Resolve the title in parallel with the subtitle search: it must not add
+    // latency, and a metadata failure falls back to the filename (or nothing).
+    const [candidates, resolvedTitle] = await Promise.all([
+      os.searchBest({
+        videoHash,
+        videoSize,
+        imdbId,
+        type: type === 'movie' ? 'movie' : 'episode',
+        season,
+        episode,
+        languages: cfg.sourceCode === 'auto' ? null : [cfg.sourceCode],
+        limit: 15,
+      }),
+      metadata.lookupTitle({ imdbId, type: mediaType, season, episode }).catch(() => null),
+    ]);
     if (!candidates.length) {
       const ident = videoHash ? `hash ${videoHash.slice(0, 8)}…` : `id ${id}`;
       return makeErrorTrack('no-subs',
         `AI Subtitle Translator: no source subtitles found for this video (${ident}).`);
     }
-    const subtitles = buildVariantTracks(base, cfg, candidates, type, id, videoHash, videoSize);
+    const title = resolvedTitle || metadata.titleFromFilename(query.filename) || '';
+    const subtitles = buildVariantTracks(base, cfg, candidates, type, id, videoHash, videoSize, title);
     res.setHeader('Cache-Control', 'public, max-age=86400, stale-if-error=86400');
     res.json({ subtitles });
   } catch (err) {
@@ -352,14 +364,18 @@ app.get('/subtitle.vtt', async (req, res) => {
     if (!q.osKey) throw new Error('OpenSubtitles.com API key is not configured');
     const os = getOSClient(q.osKey);
 
+    // The track URL is "type:videoId" (episodes: "series:tt1234567:1:12").
+    const rawId = String(q.id || '');
+    const sep = rawId.indexOf(':');
+    const idType = sep >= 0 ? rawId.slice(0, sep) : '';
+    const videoPart = sep >= 0 ? rawId.slice(sep + 1) : rawId;
+    const { imdbId: parsedImdbId, season, episode } = parseVideoId(videoPart);
+    const imdbId = parsedImdbId
+      || (/^tt\d{5,}$/i.test(String(q.imdbId || '')) ? String(q.imdbId) : null);
+
     let candidate;
     if (!q.fileId || q.mode === 'auto') {
       // "Best match" variant: resolve the best source right now.
-      const rawId = String(q.id || '');
-      const sep = rawId.indexOf(':');
-      const idType = sep >= 0 ? rawId.slice(0, sep) : '';
-      const videoPart = sep >= 0 ? rawId.slice(sep + 1) : rawId;
-      const { imdbId, season, episode } = parseVideoId(videoPart);
       const found = await os.searchBest({
         videoHash: q.hash,
         videoSize: q.size,
@@ -381,10 +397,26 @@ app.get('/subtitle.vtt', async (req, res) => {
 
     const from = String(q.source || 'auto').toLowerCase();
     const to = String(q.lang || 'en').toLowerCase();
-    const prompt = config.renderPrompt(q.prompt, { targetName: config.nameForCode(to), targetCode: to });
 
     let outCues = parsed.cues;
     if (from === 'auto' || from !== to) {
+      // The title normally rides in the track URL; resolve it only for old
+      // URLs that predate it.
+      let title = typeof q.title === 'string' ? q.title : '';
+      if (!title && imdbId) {
+        title = await metadata.lookupTitle({
+          imdbId,
+          type: idType === 'movie' ? 'movie' : 'series',
+          season,
+          episode,
+        }).catch(() => '') || '';
+      }
+      const prompt = config.renderPrompt(q.prompt, {
+        targetName: config.nameForCode(to),
+        targetCode: to,
+        title,
+        imdbId: imdbId || '',
+      });
       outCues = await translate.translateCues(parsed.cues, {
         provider: String(q.provider || 'deepseek'),
         model: q.model || '',

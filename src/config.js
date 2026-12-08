@@ -154,10 +154,27 @@ const PROVIDERS = {
 const providerOption = ([id, p]) => `${id} – ${p.label}`;
 const PROVIDER_OPTIONS = Object.entries(PROVIDERS).map(providerOption);
 
-const DEFAULT_PROMPT =
+// The prompt used when the user leaves the field at its default. It carries the
+// video's title and IMDb id (filled in per video, see renderPrompt) and tells the
+// model to use the dialogue as context, which is what makes gender, formality and
+// how characters address each other come out right.
+//
+// LEGACY_DEFAULT_PROMPT is the pre-1.1.13 default. Saved configs that still carry
+// it verbatim are upgraded to DEFAULT_PROMPT automatically.
+const LEGACY_DEFAULT_PROMPT =
   'You are a professional subtitle translator. Translate each subtitle line into {targetLang}. ' +
   'Keep names, numbers and tone unchanged. Output ONLY a JSON array of strings: exactly one ' +
   'translation per input line, in the same order, with no numbering and no extra commentary.';
+
+const DEFAULT_PROMPT =
+  'You are a professional subtitle translator. Translate each subtitle line into {targetLang}. ' +
+  'Context: these subtitles are for "{title}" (IMDb id: {imdbId}). Each request is a consecutive ' +
+  'excerpt of the same subtitle file, so use the title and the surrounding lines as context clues: ' +
+  'work out who is speaking to whom, and keep grammatical gender, number, formality and character ' +
+  'names consistent with the story (for example, pick the gender implied for the person being ' +
+  'talked about, and keep the same form of address throughout). Keep the meaning, tone, names and ' +
+  'numbers unchanged. Output ONLY a JSON array of strings: exactly one translation per input line, ' +
+  'in the same order, with no numbering and no extra commentary.';
 
 // ---------------------------------------------------------------------------
 // The config schema shown on Stremio's addon configuration screen.
@@ -191,7 +208,7 @@ function configSchema() {
     {
       key: 'prompt',
       type: 'text',
-      title: 'Translation prompt (LLM providers only; {targetLang} is replaced)',
+      title: 'Translation prompt (LLM providers only; {targetLang}, {title} and {imdbId} are replaced)',
       default: DEFAULT_PROMPT,
     },
     {
@@ -271,6 +288,11 @@ function resolveConfig(raw) {
   const sourceOpt = typeof raw.sourceLang === 'string' && raw.sourceLang ? raw.sourceLang : AUTO_OPTION;
   const sourceCode = sourceOpt.toLowerCase().startsWith('auto') ? 'auto' : codeFromOption(sourceOpt) || 'auto';
 
+  const rawPrompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : '';
+  // An untouched field, or the default saved by an older version, gets the
+  // current default (which now carries the title/IMDb context instructions).
+  const prompt = !rawPrompt || rawPrompt === LEGACY_DEFAULT_PROMPT ? DEFAULT_PROMPT : rawPrompt;
+
   return {
     providerId,
     provider,
@@ -281,15 +303,24 @@ function resolveConfig(raw) {
     targetCode,
     targetName: nameForCode(targetCode),
     sourceCode,
-    prompt: typeof raw.prompt === 'string' && raw.prompt.trim() ? raw.prompt.trim() : DEFAULT_PROMPT,
+    prompt,
   };
 }
 
 function renderPrompt(prompt, cfg) {
+  cfg = cfg || {};
   const label = cfg.targetName && cfg.targetName !== cfg.targetCode
     ? `${cfg.targetName} (${cfg.targetCode})`
     : cfg.targetCode;
-  return String(prompt || DEFAULT_PROMPT).replace(/\{targetLang\}/g, label).replace(/\{language\}/g, label);
+  // Per-video values. They are substituted with functions so a title that
+  // happens to contain "$&" or "$1" is inserted literally.
+  const title = typeof cfg.title === 'string' && cfg.title.trim() ? cfg.title.trim() : 'unknown title';
+  const imdbId = typeof cfg.imdbId === 'string' && cfg.imdbId.trim() ? cfg.imdbId.trim() : 'unknown';
+  return String(prompt || DEFAULT_PROMPT)
+    .replace(/\{targetLang\}/g, () => label)
+    .replace(/\{language\}/g, () => label)
+    .replace(/\{title\}/g, () => title)
+    .replace(/\{imdbId\}/g, () => imdbId);
 }
 
 // ---------------------------------------------------------------------------
